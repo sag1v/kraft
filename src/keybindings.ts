@@ -45,9 +45,15 @@ export function getEffectiveCombo(
   return getPresetBindings(settings.keybindingPreset)[id];
 }
 
+/** Splits a combo into its parts. The key itself can be '+', as in 'Cmd++'. */
+function splitCombo(combo: string): string[] {
+  if (!combo.endsWith('+')) return combo.split('+');
+  return [...combo.slice(0, -1).split('+').filter(Boolean), '+'];
+}
+
 export function matchesKeyCombo(e: KeyboardEvent, combo: string): boolean {
   if (!combo) return false;
-  const parts = combo.split('+');
+  const parts = splitCombo(combo);
   const key = parts[parts.length - 1];
   const mods = parts.slice(0, -1).map(p => p.toLowerCase());
 
@@ -80,8 +86,7 @@ export function matchesKeyCombo(e: KeyboardEvent, combo: string): boolean {
 export function comboToDisplay(combo: string): string {
   if (!combo) return '';
   const sep = IS_MAC ? '' : '+';
-  return combo
-    .split('+')
+  return splitCombo(combo)
     .map(p => {
       switch (p) {
         case 'Mod':    return IS_MAC ? '⌘' : 'Ctrl';
@@ -103,7 +108,7 @@ export function eventToCombo(e: KeyboardEvent): string | null {
 
   const parts: string[] = [];
   if (e.metaKey)  parts.push('Cmd');
-  else if (e.ctrlKey) parts.push('Ctrl');
+  if (e.ctrlKey)  parts.push('Ctrl');
   if (e.altKey)   parts.push('Alt');
   if (e.shiftKey) parts.push('Shift');
   parts.push(e.key);

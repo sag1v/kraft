@@ -12,6 +12,7 @@ export function EditorPanel() {
   const {
     openFilePath,
     openFiles,
+    allOpenFiles,
     closeFileTab,
     closeOtherFileTabs,
     closeAllFileTabs,
@@ -96,11 +97,11 @@ export function EditorPanel() {
   }, [editDrafts, fileVersions]);
 
   useEffect(() => {
-    if (!openFiles.length || !window.api?.watchFile || !window.api?.onFileChanged) return;
-    openFiles.forEach(f => window.api.watchFile(f));
+    if (!allOpenFiles.length || !window.api?.watchFile || !window.api?.onFileChanged) return;
+    allOpenFiles.forEach(f => window.api.watchFile(f));
     const timers: Record<string, ReturnType<typeof setTimeout>> = {};
     const unsubscribe = window.api.onFileChanged((changedPath) => {
-      if (!openFiles.includes(changedPath)) return;
+      if (!allOpenFiles.includes(changedPath)) return;
       if (timers[changedPath]) clearTimeout(timers[changedPath]);
       timers[changedPath] = setTimeout(() => {
         delete timers[changedPath];
@@ -109,10 +110,10 @@ export function EditorPanel() {
     });
     return () => {
       Object.values(timers).forEach(clearTimeout);
-      openFiles.forEach(f => window.api.unwatchFile(f));
+      allOpenFiles.forEach(f => window.api.unwatchFile(f));
       unsubscribe();
     };
-  }, [openFiles]);
+  }, [allOpenFiles]);
 
   // Handle navigation requests from search panel
   useEffect(() => {
@@ -230,7 +231,7 @@ export function EditorPanel() {
   }, [openFilePath, fileVersions]);
 
   useEffect(() => {
-    const staleKeys = Object.keys(contentCache).filter(k => !openFiles.includes(k));
+    const staleKeys = Object.keys(contentCache).filter(k => !allOpenFiles.includes(k));
     if (staleKeys.length > 0) {
       setContentCache(prev => {
         const next = { ...prev };
@@ -250,7 +251,7 @@ export function EditorPanel() {
         return next;
       });
     }
-  }, [openFiles]);
+  }, [allOpenFiles]);
 
   const cached = openFilePath ? contentCache[openFilePath] : undefined;
   const content = cached?.content ?? null;

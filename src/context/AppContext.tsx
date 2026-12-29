@@ -66,6 +66,8 @@ interface UIContextValue {
   openFilePath: string | null;
   setOpenFilePath: (path: string | null) => void;
   openFiles: string[];
+  /** Files open in any terminal tab. openFiles has only those of the active one. */
+  allOpenFiles: string[];
   closeFileTab: (path: string) => void;
   closeOtherFileTabs: (keepPath: string) => void;
   closeAllFileTabs: () => void;
@@ -297,7 +299,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
         const saved = await window.api.getSettings();
         if (saved && Object.keys(saved).length > 0) {
-          const merged = { ...defaultSettings, ...saved } as AppSettings;
+          // These two change outside of this settings state. A copy here would go stale
+          // and overwrite the newer value on the next save.
+          const { zoomLevel: _zoom, recentlyClosedGroups: _closed, ...ownSettings } = saved;
+          const merged = { ...defaultSettings, ...ownSettings } as AppSettings;
           // Migrate legacy panelOrder -> panelLayout
           if (!merged.panelLayout && (saved as any).panelOrder) {
             merged.panelLayout = [(saved as any).panelOrder as PanelId[]];
@@ -876,6 +881,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const sessionTabs = activeGroupId ? openFileTabsMap[activeGroupId] : undefined;
   const openFiles = sessionTabs?.files ?? [];
   const openFilePath = sessionTabs?.activeFile ?? null;
+  const allOpenFiles = useMemo(
+    () => [...new Set(Object.values(openFileTabsMap).flatMap(t => t.files))],
+    [openFileTabsMap],
+  );
 
   const setOpenFilePath = useCallback((path: string | null) => {
     const gid = activeGroupIdRef.current;
@@ -1508,6 +1517,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     openFilePath,
     setOpenFilePath,
     openFiles,
+    allOpenFiles,
     closeFileTab,
     closeOtherFileTabs,
     closeAllFileTabs,
@@ -1526,7 +1536,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setGitErrorViewContent,
     errorViewTitle,
     setErrorViewTitle,
-  }), [theme, layout, panelLayout, settings, settingsOpen, homeDir, openFilePath, openFiles, settingsLoaded, panelVisibility, maximizedPanel, diffFilePath, gitError, gitErrorViewContent, errorViewTitle,
+  }), [theme, layout, panelLayout, settings, settingsOpen, homeDir, openFilePath, openFiles, allOpenFiles, settingsLoaded, panelVisibility, maximizedPanel, diffFilePath, gitError, gitErrorViewContent, errorViewTitle,
        setThemeId, setLayout, setPanelLayout, updateSettings, setPanelVisibility, setMaximizedPanel, setOpenFilePath, closeFileTab, closeOtherFileTabs, closeAllFileTabs, setActiveFileTab, reorderFileTabs, setDiffFilePath]);
 
   const sessionValue = useMemo<SessionContextValue>(() => ({
