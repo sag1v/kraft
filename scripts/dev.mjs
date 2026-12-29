@@ -33,6 +33,7 @@ async function buildElectron() {
     entryPoints: [
       path.join(root, 'electron/main.ts'),
       path.join(root, 'electron/preload.ts'),
+      path.join(root, 'electron/pty-host.ts'),
     ],
     bundle: true,
     platform: 'node',

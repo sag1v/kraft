@@ -180,6 +180,15 @@ export class ClaudeCodeProvider implements AgentProvider {
   readonly id = 'claude-code';
   readonly displayName = 'Claude Code';
 
+  async candidatePids(): Promise<number[]> {
+    try {
+      const files = await fs.promises.readdir(CLAUDE_SESSIONS_DIR);
+      return files.map(f => Number(f.match(/^(\d+)\.json$/)?.[1])).filter(pid => pid > 0);
+    } catch {
+      return []; // Claude Code never ran on this machine
+    }
+  }
+
   async detect(terminalPid: number, _cwd: string): Promise<AgentDetectionResult | null> {
     const session = findSessionFile(terminalPid);
     if (session) {

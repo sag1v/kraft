@@ -7,9 +7,9 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { AgentManager } from './agent-providers';
 import { UpdateChecker } from './update-checker';
+import { spawnPty, startPtyHost, type PtyProcess } from './pty-client';
 
 const execFileAsync = promisify(execFile);
-const pty = require('node-pty');
 
 // Wrapper that injects the user's full shell environment (PATH, nvm, etc.) so
 // that hooks and tools like npx/node are always resolvable in headless execs.
@@ -42,7 +42,7 @@ const agentManager = new AgentManager();
 const updateChecker = new UpdateChecker();
 
 interface PtyInstance {
-  process: any;
+  process: PtyProcess;
   pid: number;
   shell: string;
   webContentsId: number;
@@ -109,6 +109,22 @@ __kraft_osc7
 }
 
 const ptyInstances = new Map<string, PtyInstance>();
+
+// OSC 7 regex: \e]7;url\e\\ or \e]7;url\a
+const OSC7_RE = /\x1b\]7;(file:\/\/[^\x07\x1b]*?)(?:\x07|\x1b\\)/g;
+
+/** Tracks the cwd from OSC 7 sequences, so that terminal-get-cwd can skip lsof. */
+function trackCwd(id: string, data: string): void {
+  if (!data.includes('\x1b]7;')) return;
+  const instance = ptyInstances.get(id);
+  if (!instance) return;
+  for (const match of data.matchAll(OSC7_RE)) {
+    try {
+      const cwd = decodeURIComponent(new URL(match[1]).pathname);
+      if (cwd) instance.trackedCwd = cwd;
+    } catch { /* invalid URL, ignore */ }
+  }
+}
 
 function destroyPty(id: string): void {
   const instance = ptyInstances.get(id);
@@ -596,12 +612,10 @@ function setupMenu() {
 }
 
 function createWindow() {
-  const iconPath = path.join(__dirname, '..', 'assets', 'icon.png');
-  const icon = nativeImage.createFromPath(iconPath);
-
-  if (process.platform === 'darwin') {
-    app.dock.setIcon(icon);
-  }
+  // macOS takes the icon from the app bundle and ignores this option
+  const icon = process.platform === 'darwin'
+    ? undefined
+    : nativeImage.createFromPath(path.join(__dirname, '..', 'assets', 'icon.png'));
 
   const win = new BrowserWindow({
     title: 'Kraft',
@@ -619,6 +633,9 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      // Without this, terminals in a covered window process output so slowly
+      // that flow control would hold back the programs that run in them
+      backgroundThrottling: false,
     },
   });
 
@@ -675,6 +692,31 @@ function createWindow() {
       mainWindow = remaining.length > 0 ? remaining[0] : null;
     }
   });
+}
+
+// Remembers which repo a directory belongs to, so a status refresh needs one git process
+// and not two. Entries expire, because "git init" can change the answer.
+const REPO_ROOT_TTL = 30_000;
+const REPO_ROOT_MAX = 200;
+const repoRootCache = new Map<string, { root: string; expires: number }>();
+
+async function findRepoRoot(dirPath: string): Promise<string | null> {
+  const cached = repoRootCache.get(dirPath);
+  if (cached && cached.expires > Date.now() && fs.existsSync(path.join(cached.root, '.git'))) return cached.root;
+  repoRootCache.delete(dirPath);
+  try {
+    const { stdout } = await shellExec('git', ['rev-parse', '--show-toplevel'], {
+      cwd: dirPath,
+      encoding: 'utf-8',
+      timeout: 3000,
+    });
+    const root = stdout.trim();
+    if (repoRootCache.size >= REPO_ROOT_MAX) repoRootCache.delete(repoRootCache.keys().next().value!);
+    repoRootCache.set(dirPath, { root, expires: Date.now() + REPO_ROOT_TTL });
+    return root;
+  } catch {
+    return null;
+  }
 }
 
 function setupIPC() {
@@ -1109,22 +1151,13 @@ function setupIPC() {
   });
 
   ipcMain.handle('get-git-status', async (_event, dirPath: string) => {
-    let repoRoot: string;
-    try {
-      const { stdout: rootStdout } = await shellExec('git', ['rev-parse', '--show-toplevel'], {
-        cwd: dirPath,
-        encoding: 'utf-8',
-        timeout: 3000,
-      });
-      repoRoot = rootStdout.trim();
-    } catch {
-      return { files: {}, staged: {}, repoRoot: null, ignored: [] };
-    }
+    const repoRoot = await findRepoRoot(dirPath);
+    if (!repoRoot) return { files: {}, staged: {}, repoRoot: null, ignored: [] };
     return enqueueGitOp(repoRoot, async () => {
     try {
 
       // --no-optional-locks: a background refresh must not rewrite the index that we watch
-      const { stdout } = await shellExec('git', ['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=all'], {
+      const { stdout } = await shellExec('git', ['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=all', '--ignored=matching'], {
         cwd: repoRoot,
         encoding: 'utf-8',
         timeout: 5000,
@@ -1143,6 +1176,7 @@ function setupIPC() {
         return 'modified';
       };
 
+      const ignored: string[] = [];
       const records = stdout.split('\0').filter(Boolean);
       for (let i = 0; i < records.length; i++) {
         const indexStatus = records[i][0];
@@ -1150,6 +1184,11 @@ function setupIPC() {
         const fullPath = path.join(repoRoot, records[i].substring(3));
         // A rename or copy is followed by a record that holds only the old path
         if ('RC'.includes(indexStatus) || 'RC'.includes(workTreeStatus)) i++;
+
+        if (indexStatus === '!') {
+          ignored.push(fullPath.replace(/\/$/, ''));
+          continue;
+        }
 
         if (indexStatus === '?' && workTreeStatus === '?') {
           files[fullPath] = 'untracked';
@@ -1171,19 +1210,6 @@ function setupIPC() {
           files[fullPath] = simplifyStatus(workTreeStatus);
         }
       }
-
-      let ignored: string[] = [];
-      try {
-        const { stdout: ignoredStdout } = await shellExec(
-          'git',
-          ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
-          { cwd: repoRoot, encoding: 'utf-8', timeout: 5000, maxBuffer: GIT_LIST_MAX_BUFFER },
-        );
-        ignored = ignoredStdout
-          .split('\0')
-          .filter(Boolean)
-          .map((p) => path.join(repoRoot, p.endsWith('/') ? p.slice(0, -1) : p));
-      } catch { /* ignore errors — ignored list is best-effort */ }
 
       return { files, staged, repoRoot, ignored };
     } catch {
@@ -1386,13 +1412,35 @@ function setupIPC() {
       ? { ...baseEnv, ...zshIntegration.extraEnv }
       : baseEnv;
 
-    const ptyProcess = pty.spawn(shellPath, shellArgs, {
-      name: 'xterm-256color',
-      cols: options.cols || 80,
-      rows: options.rows || 24,
-      cwd: options.cwd || os.homedir(),
-      env,
-    });
+    let ptyProcess: PtyProcess;
+    try {
+      ptyProcess = await spawnPty(shellPath, shellArgs, {
+        name: 'xterm-256color',
+        cols: options.cols || 80,
+        rows: options.rows || 24,
+        cwd: options.cwd || os.homedir(),
+        env,
+      }, {
+        onData: (data) => {
+          sendToWebContents(webContentsId, 'terminal-data', id, data);
+          trackCwd(id, data);
+        },
+        onExit: (exitCode) => {
+          zshIntegration?.cleanup();
+          ptyInstances.delete(id);
+          sendToWebContents(webContentsId, 'terminal-exit', id, exitCode);
+        },
+      });
+    } catch (e) {
+      zshIntegration?.cleanup();
+      throw e;
+    }
+
+    const owner = electronWebContents.fromId(webContentsId);
+    if (!owner || owner.isDestroyed()) {
+      ptyProcess.kill();
+      throw new Error('The window closed before its terminal started');
+    }
 
     ptyInstances.set(id, {
       process: ptyProcess,
@@ -1403,32 +1451,6 @@ function setupIPC() {
     });
 
     agentManager.registerTerminal(id, ptyProcess.pid, options.cwd || os.homedir());
-
-    // OSC 7 regex: \e]7;url\e\\ or \e]7;url\a
-    const osc7Re = /\x1b\]7;(file:\/\/[^\x07\x1b]*?)(?:\x07|\x1b\\)/g;
-
-    ptyProcess.onData((data: string) => {
-      sendToWebContents(webContentsId, 'terminal-data', id, data);
-      // Track cwd from OSC 7 sequences so getTerminalCwd can skip lsof
-      let m: RegExpExecArray | null;
-      osc7Re.lastIndex = 0;
-      while ((m = osc7Re.exec(data)) !== null) {
-        try {
-          const url = new URL(m[1]);
-          const cwd = decodeURIComponent(url.pathname);
-          if (cwd) {
-            const inst = ptyInstances.get(id);
-            if (inst) inst.trackedCwd = cwd;
-          }
-        } catch { /* invalid URL, ignore */ }
-      }
-    });
-
-    ptyProcess.onExit(({ exitCode }: { exitCode: number }) => {
-      zshIntegration?.cleanup();
-      ptyInstances.delete(id);
-      sendToWebContents(webContentsId, 'terminal-exit', id, exitCode);
-    });
 
     if (shellEnvFailed) {
       const warn = '\x1b[33m[Kraft] Warning: Could not load shell environment. '
@@ -1444,6 +1466,10 @@ function setupIPC() {
     if (instance) {
       instance.process.write(data);
     }
+  });
+
+  ipcMain.on('terminal-ack', (_event, id: string, chars: number) => {
+    ptyInstances.get(id)?.process.ack(chars);
   });
 
   ipcMain.on('terminal-resize', (_event, id: string, cols: number, rows: number) => {
@@ -1801,10 +1827,17 @@ agentManager.setOnAgentExited((terminalId) => {
 app.setName('Kraft');
 
 app.whenReady().then(() => {
+  startPtyHost();
   getShellEnv();
   setupIPC();
   setupMenu();
   createWindow();
+
+  // The packaged app has its icon in the bundle. Setting it takes ~0.3 s, so in
+  // development do it after the window is up.
+  if (process.platform === 'darwin' && !app.isPackaged) {
+    setTimeout(() => app.dock.setIcon(path.join(__dirname, '..', 'assets', 'icon.png')), 2000);
+  }
 
   if (process.platform === 'darwin') app.clearRecentDocuments();
   rebuildDockMenu();

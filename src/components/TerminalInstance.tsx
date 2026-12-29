@@ -513,10 +513,13 @@ export const TerminalInstance = React.memo(function TerminalInstance({
       }, 150);
     };
 
+    // Output from before this mount will never be written here, so do not count it as pending
+    window.api.ackTerminal(sessionIdRef.current, Infinity);
+
     const removeDataListener = window.api.onTerminalData((termId, data) => {
       if (termId === sessionIdRef.current) {
         if (!receivedFirstOutput) receivedFirstOutput = true;
-        xterm.write(data);
+        xterm.write(data, () => window.api.ackTerminal(termId, data.length));
         if (cwdCheckArmed) checkCwdSoon();
       }
     });
