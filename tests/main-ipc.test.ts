@@ -19,6 +19,8 @@ const h = vi.hoisted(() => {
   );
   return {
     home,
+    windowClosed: false,
+    gitCalls: [] as string[][],
     invoke: new Map<string, (...args: any[]) => any>(),
     on: new Map<string, (...args: any[]) => any>(),
     pageEvents: new Map<string, (...args: any[]) => any>(),
@@ -26,7 +28,21 @@ const h = vi.hoisted(() => {
   };
 });
 
-vi.mock('electron', () => {
+vi.mock('electron', async () => {
+  const { EventEmitter } = await import('events');
+  const { createPtyHost } = await import('../electron/pty-host-core');
+  // Runs the real host code in this process
+  const utilityProcess = {
+    fork() {
+      const child: any = new EventEmitter();
+      const handle = createPtyHost(
+        (...args: any[]) => require('node-pty').spawn(...args),
+        (message) => setImmediate(() => child.emit('message', message)),
+      );
+      child.postMessage = (message: any) => setImmediate(() => handle(message));
+      return child;
+    },
+  };
   class BrowserWindow {
     static getAllWindows() { return []; }
     static getFocusedWindow() { return null; }
@@ -43,13 +59,14 @@ vi.mock('electron', () => {
       dock: { setIcon() {}, setMenu() {} },
     },
     BrowserWindow,
+    utilityProcess,
     ipcMain: {
       handle: (channel: string, fn: any) => h.invoke.set(channel, fn),
       on: (channel: string, fn: any) => h.on.set(channel, fn),
     },
     webContents: {
       fromId: (id: number) => ({
-        isDestroyed: () => false,
+        isDestroyed: () => h.windowClosed,
         send: (channel: string, ...args: any[]) => h.sent.push({ id, channel, args }),
       }),
     },
@@ -57,6 +74,17 @@ vi.mock('electron', () => {
     nativeImage: { createFromPath: () => ({}) },
     shell: {}, dialog: {}, clipboard: {},
   };
+});
+vi.mock('child_process', async (importOriginal) => {
+  const original = await importOriginal<typeof import('child_process')>();
+  const { promisify } = await import('util');
+  const run = promisify(original.execFile);
+  const execFile: any = (...args: any[]) => (original.execFile as any)(...args);
+  execFile[promisify.custom] = (cmd: string, args: string[], opts: any) => {
+    if (cmd === 'git') h.gitCalls.push(args);
+    return run(cmd, args, opts);
+  };
+  return { ...original, execFile, default: { ...original, execFile } };
 });
 vi.mock('electron-updater', () => ({
   autoUpdater: { on() {}, checkForUpdates: async () => null },
@@ -138,6 +166,22 @@ describe('git status', () => {
     write(root, 'dir/file.txt');
     const res = await invoke('git-discard-changes', [], [path.join(root, 'dir')], root);
     expect(res.success).toBe(false);
+  });
+});
+
+describe('git status refresh', () => {
+  it('starts one git process once the repo is known, and notices when the repo is gone', async () => {
+    const root = repo({ 'a.txt': 'a\n', '.gitignore': 'out/\n' });
+    write(root, 'out/deep/file.txt');
+    await invoke('get-git-status', root);
+    write(root, 'a.txt', 'b\n');
+    h.gitCalls.length = 0;
+    const res = await invoke('get-git-status', root);
+    expect(h.gitCalls).toHaveLength(1);
+    expect(res.files).toEqual({ [path.join(root, 'a.txt')]: 'modified' });
+    expect(res.ignored).toEqual([path.join(root, 'out')]);
+    fs.rmSync(path.join(root, '.git'), { recursive: true });
+    expect((await invoke('get-git-status', root)).repoRoot).toBeNull();
   });
 });
 
@@ -318,6 +362,24 @@ describe.skipIf(!fs.existsSync('/bin/zsh'))('zsh terminal', () => {
     expect(created).toHaveLength(1);
     emit(1, 'terminal-destroy', id);
     await vi.waitFor(() => expect(integrationDirs()).not.toContain(created[0]), 3000);
+  });
+
+  it('rejects and cleans up when the shell cannot start', async () => {
+    const before = integrationDirs().length;
+    const failing = h.invoke.get('create-terminal')!(eventFrom(1), { cwd: h.home, shell: '/bin/zsh', cols: 'bad' });
+    await expect(failing).rejects.toThrow();
+    expect(integrationDirs()).toHaveLength(before);
+  });
+
+  it('ends a shell whose window closed while it was starting', async () => {
+    const before = integrationDirs().length;
+    h.windowClosed = true;
+    try {
+      await expect(invoke('create-terminal', { cwd: h.home, shell: '/bin/zsh' })).rejects.toThrow('window closed');
+    } finally {
+      h.windowClosed = false;
+    }
+    await vi.waitFor(() => expect(integrationDirs()).toHaveLength(before), 3000);
   });
 
   it('ends the shells of a window when its page is reloaded', async () => {

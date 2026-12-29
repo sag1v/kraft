@@ -88,6 +88,10 @@ const api = {
     ipcRenderer.send('terminal-write', id, data);
   },
 
+  ackTerminal: (id: string, chars: number): void => {
+    ipcRenderer.send('terminal-ack', id, chars);
+  },
+
   resizeTerminal: (id: string, cols: number, rows: number): void => {
     ipcRenderer.send('terminal-resize', id, cols, rows);
   },

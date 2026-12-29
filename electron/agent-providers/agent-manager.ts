@@ -11,12 +11,15 @@ interface TrackedTerminal {
   watcher: AgentSessionWatcher | null;
   detectedAgent: string | null;
   agentPid: number | null;
-  pollTimer: ReturnType<typeof setInterval> | null;
 }
+
+const POLL_INTERVAL_MS = 3000;
 
 export class AgentManager {
   private providers: AgentProvider[] = [];
   private terminals = new Map<string, TrackedTerminal>();
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private polling = false;
   private onDirsChanged: ((terminalId: string, dirs: AgentContextDir[]) => void) | null = null;
   private onDetected: ((terminalId: string, agentId: string) => void) | null = null;
   private onExited: ((terminalId: string) => void) | null = null;
@@ -44,30 +47,49 @@ export class AgentManager {
       watcher: null,
       detectedAgent: null,
       agentPid: null,
-      pollTimer: null,
     };
 
-    tracked.pollTimer = setInterval(() => {
-      this.tryDetectAgent(terminalId, tracked);
-    }, 3000);
-
     this.terminals.set(terminalId, tracked);
+    this.pollTimer ??= setInterval(() => this.poll(), POLL_INTERVAL_MS);
   }
 
   unregisterTerminal(terminalId: string) {
     const tracked = this.terminals.get(terminalId);
     if (!tracked) return;
 
-    if (tracked.pollTimer) clearInterval(tracked.pollTimer);
     tracked.watcher?.stop();
     this.terminals.delete(terminalId);
+    if (this.terminals.size === 0 && this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
   }
 
   getContextDirs(terminalId: string): AgentContextDir[] {
     return this.terminals.get(terminalId)?.watcher?.getContextDirs() ?? [];
   }
 
-  private async tryDetectAgent(terminalId: string, tracked: TrackedTerminal) {
+  /** One scan serves all terminals, and it lists processes only when an agent can be running. */
+  private async poll() {
+    if (this.polling) return;
+    this.polling = true;
+    try {
+      const waiting = [...this.terminals].filter(([, tracked]) => !tracked.watcher);
+      if (waiting.length === 0) return;
+      const candidates = new Set((await Promise.all(this.providers.map(p => p.candidatePids()))).flat());
+      if (candidates.size === 0 && waiting.every(([, tracked]) => tracked.agentPid === null)) return;
+
+      const children = await this.getProcessChildren();
+      await Promise.all(waiting.map(([terminalId, tracked]) => {
+        const pids = withDescendants(tracked.terminalPid, children).filter(pid => candidates.has(pid));
+        return this.tryDetectAgent(terminalId, tracked, pids);
+      }));
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  private async tryDetectAgent(terminalId: string, tracked: TrackedTerminal, pidsToCheck: number[]) {
     if (tracked.watcher) return;
 
     if (tracked.agentPid) {
@@ -86,9 +108,6 @@ export class AgentManager {
         return;
       }
     }
-
-    const descendantPids = await this.getDescendantPids(tracked.terminalPid);
-    const pidsToCheck = [tracked.terminalPid, ...descendantPids];
 
     for (const provider of this.providers) {
       for (const pid of pidsToCheck) {
@@ -114,10 +133,6 @@ export class AgentManager {
           if (watcher) {
             console.log(`[Kraft] Session watcher started for ${result.displayName}`);
             tracked.watcher = watcher;
-            if (tracked.pollTimer) {
-              clearInterval(tracked.pollTimer);
-              tracked.pollTimer = null;
-            }
 
             watcher.onContextDirsChanged((dirs) => {
               console.log(`[Kraft] Context dirs changed for ${terminalId}:`, dirs);
@@ -151,35 +166,26 @@ export class AgentManager {
 
     this.onDirsChanged?.(terminalId, []);
     this.onExited?.(terminalId);
-
-    tracked.pollTimer = setInterval(() => {
-      this.tryDetectAgent(terminalId, tracked);
-    }, 3000);
   }
 
-  private async getDescendantPids(parentPid: number): Promise<number[]> {
-    const all: number[] = [];
-    const queue = [parentPid];
-    const visited = new Set<number>();
-
-    while (queue.length > 0) {
-      const pid = queue.shift()!;
-      if (visited.has(pid)) continue;
-      visited.add(pid);
-
-      try {
-        const { stdout } = await execFileAsync('pgrep', ['-P', String(pid)], {
-          encoding: 'utf-8',
-          timeout: 2000,
-        });
-        const children = stdout.split('\n').filter(Boolean).map(Number).filter(n => !isNaN(n));
-        for (const child of children) {
-          all.push(child);
-          queue.push(child);
-        }
-      } catch { /* no children */ }
-    }
-    return all;
+  /** Maps each pid to the pids of its children. */
+  private async getProcessChildren(): Promise<Map<number, number[]>> {
+    const children = new Map<number, number[]>();
+    try {
+      const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,ppid='], {
+        encoding: 'utf-8',
+        timeout: 2000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      for (const line of stdout.split('\n')) {
+        const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+        if (!pid) continue;
+        const siblings = children.get(ppid);
+        if (siblings) siblings.push(pid);
+        else children.set(ppid, [pid]);
+      }
+    } catch { /* try again at the next poll */ }
+    return children;
   }
 
   stopAll() {
@@ -187,4 +193,12 @@ export class AgentManager {
       this.unregisterTerminal(id);
     }
   }
+}
+
+function withDescendants(rootPid: number, children: Map<number, number[]>): number[] {
+  const all = new Set([rootPid]);
+  for (const pid of all) {
+    for (const child of children.get(pid) ?? []) all.add(child);
+  }
+  return [...all];
 }

@@ -270,6 +270,7 @@ export interface ElectronAPI {
   gitCreateBranch: (repoRoot: string, branch: string) => Promise<GitResult>;
   createTerminal: (options: { cwd?: string; shell?: string; cols?: number; rows?: number }) => Promise<TerminalInfo>;
   writeTerminal: (id: string, data: string) => void;
+  ackTerminal: (id: string, chars: number) => void;
   resizeTerminal: (id: string, cols: number, rows: number) => void;
   getTerminalCwd: (id: string) => Promise<string | null>;
   resolveFilePath: (rawPath: string, cwd?: string) => Promise<string | null>;
