@@ -94,6 +94,7 @@ export class AgentManager {
       for (const pid of pidsToCheck) {
         try {
           const result = await provider.detect(pid, tracked.cwd);
+          if (this.terminals.get(terminalId) !== tracked) return; // closed while we waited
           if (!result) continue;
 
           const firstDetection = tracked.detectedAgent === null;
@@ -106,6 +107,10 @@ export class AgentManager {
           }
 
           const watcher = await provider.watchSession(pid, tracked.cwd);
+          if (this.terminals.get(terminalId) !== tracked) {
+            watcher?.stop();
+            return;
+          }
           if (watcher) {
             console.log(`[Kraft] Session watcher started for ${result.displayName}`);
             tracked.watcher = watcher;

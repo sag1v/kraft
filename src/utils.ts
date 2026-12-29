@@ -9,6 +9,11 @@ export function isPathWithinRoot(filePath: string, root: string): boolean {
 }
 
 export function shortenPath(path: string, homeDir: string): string {
-  if (!path) return path;
-  return homeDir ? path.replace(homeDir, '~') : path;
+  if (!path || !homeDir || !isPathWithinRoot(path, homeDir)) return path;
+  return '~' + path.slice(normPath(homeDir).length);
+}
+
+/** Quotes a string so that a POSIX shell takes it literally. */
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }

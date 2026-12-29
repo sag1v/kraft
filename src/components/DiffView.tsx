@@ -50,8 +50,9 @@ function parseDiff(diffText: string): DiffHunk[] {
   return hunks;
 }
 
-function buildNewFileHunks(content: string): DiffHunk[] {
+export function buildNewFileHunks(content: string): DiffHunk[] {
   const lines = content.split('\n');
+  if (lines[lines.length - 1] === '') lines.pop(); // the trailing newline does not start a new line
   return [{
     header: `@@ -0,0 +1,${lines.length} @@ (new file)`,
     lines: lines.map((line, i) => ({

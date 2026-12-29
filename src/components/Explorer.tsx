@@ -3,7 +3,7 @@ import { VscFolderOpened, VscFiles, VscSourceControl, VscNewFile, VscNewFolder, 
 import { useUIContext, useSessionContext } from '../context/AppContext';
 import { FileIcon } from './FileIcon';
 import { IconButton, PanelMinimizeButton, PanelMaximizeButton } from './IconButton';
-import { shortenPath, normPath, isPathWithinRoot } from '../utils';
+import { shortenPath, normPath, isPathWithinRoot, shellQuote } from '../utils';
 import type { DirEntry, GitFileStatus, AgentContextDir, DirReadResult, ContentSearchFileResult } from '../types';
 import { tooltipWithShortcut } from '../shortcuts';
 
@@ -89,6 +89,30 @@ function CreateInputRow({ depth, type, value, onChange, onConfirm, onCancel }: {
   );
 }
 
+// Changes when the files on disk may have changed. Expanded folders then read their entries again.
+const TreeRefreshCtx = createContext(0);
+
+function useReloadOnTreeRefresh(
+  dirPath: string,
+  isLoaded: boolean,
+  showHiddenFiles: boolean,
+  setEntries: (entries: DirEntry[]) => void,
+) {
+  const refreshKey = useContext(TreeRefreshCtx);
+  const seenKeyRef = useRef(refreshKey);
+  useEffect(() => {
+    if (seenKeyRef.current === refreshKey) return;
+    seenKeyRef.current = refreshKey;
+    if (!isLoaded) return;
+    let cancelled = false;
+    window.api.readDirectory(dirPath, true, undefined, showHiddenFiles)
+      .then((res) => { if (!cancelled) setEntries(res.entries); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
+}
+
 interface TreeNodeProps {
   entry: DirEntry;
   depth: number;
@@ -110,6 +134,7 @@ function TreeNode({ entry, depth, onFileClick, onFileDoubleClick, onContextMenu,
   const [loading, setLoading] = useState(false);
   const fileRowRef = useRef<HTMLDivElement>(null);
   const createCtx = useContext(CreateCtx);
+  useReloadOnTreeRefresh(entry.path, children !== null, showHiddenFiles, setChildren);
 
   useEffect(() => {
     setIsOpen(false);
@@ -180,7 +205,7 @@ function TreeNode({ entry, depth, onFileClick, onFileDoubleClick, onContextMenu,
       setLoading(false);
     }
     setIsOpen((prev) => !prev);
-  }, [entry, isOpen, children, onFileClick]);
+  }, [entry, isOpen, children, onFileClick, showHiddenFiles]);
 
   const fileStatus = entry.isDirectory
     ? getFolderStatus(entry.path, gitStatus)
@@ -921,6 +946,7 @@ function ContextDirSection({ dir, onFileClick, onFileDoubleClick, onContextMenu,
   const [isOpen, setIsOpen] = useState(true);
   const [entries, setEntries] = useState<DirEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
+  useReloadOnTreeRefresh(dir.path, entries !== null, showHiddenFiles, setEntries);
 
   useEffect(() => {
     if (!isOpen || entries !== null) return;
@@ -1277,6 +1303,7 @@ export function Explorer() {
   const [truncatedInfo, setTruncatedInfo] = useState<{ truncated: boolean; totalCount: number }>({ truncated: false, totalCount: 0 });
   const [loading, setLoading] = useState(false);
   const [collapseKey, setCollapseKey] = useState(0);
+  const [treeRefreshKey, setTreeRefreshKey] = useState(0);
   const [platform, setPlatform] = useState('darwin');
   const [pendingCreate, setPendingCreate] = useState<CreateState | null>(null);
   const [fileContextMenu, setFileContextMenu] = useState<{ x: number; y: number; path: string; isDirectory: boolean } | null>(null);
@@ -1341,6 +1368,7 @@ export function Explorer() {
 
     setExplorerRoot(dirPath);
     loadedRootRef.current = dirPath;
+    if (forceRefresh) setTreeRefreshKey(k => k + 1);
     if (!forceRefresh || entriesRef.current.length === 0) {
       setLoading(true);
     }
@@ -1365,7 +1393,7 @@ export function Explorer() {
     if (loadedRootRef.current === dirPath) {
       setLoading(false);
     }
-  }, [setExplorerRoot, activeGroupId]);
+  }, [setExplorerRoot, activeGroupId, settings.showHiddenFiles]);
 
   useEffect(() => {
     if (!explorerRoot || !activeGroupId) return;
@@ -1796,6 +1824,7 @@ export function Explorer() {
   const rootNameColor = rootFolderStatus ? STATUS_COLOR_VAR[rootFolderStatus] : undefined;
 
   return (
+    <TreeRefreshCtx.Provider value={treeRefreshKey}>
     <CreateCtx.Provider value={{ pending: pendingCreate, onChange: changeCreateValue, onCancel: cancelCreate }}>
     <>
     <div className="panel explorer-panel">
@@ -2091,8 +2120,7 @@ export function Explorer() {
                 className="tab-context-item"
                 onClick={() => {
                   if (focusedPaneId) {
-                    const escaped = fileContextMenu.path.replace(/"/g, '\\"');
-                    window.api.writeTerminal(focusedPaneId, `cd "${escaped}"\r`);
+                    window.api.writeTerminal(focusedPaneId, `cd ${shellQuote(fileContextMenu.path)}\r`);
                     setPanelVisibility('terminal', true);
                     requestAnimationFrame(() => {
                       document.querySelector<HTMLElement>(
@@ -2143,5 +2171,6 @@ export function Explorer() {
     })()}
     </>
     </CreateCtx.Provider>
+    </TreeRefreshCtx.Provider>
   );
 }

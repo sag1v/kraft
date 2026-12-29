@@ -4,11 +4,15 @@ import { StateField, Text, RangeSetBuilder, EditorState } from '@codemirror/stat
 export interface ConflictBlock {
   index: number;
   ourMarkerLine: number;   // 1-based line of <<<<<<<
+  baseMarkerLine?: number; // 1-based line of |||||||, only in diff3 style conflicts
   sepLine: number;         // 1-based line of =======
   theirMarkerLine: number; // 1-based line of >>>>>>>
   ourLabel: string;
   theirLabel: string;
 }
+
+// Git markers have exactly 7 characters. Longer runs are content, such as a Markdown underline.
+const isMarker = (text: string, marker: string) => text === marker || text.startsWith(marker + ' ');
 
 export function parseConflictBlocks(doc: Text): ConflictBlock[] {
   const blocks: ConflictBlock[] = [];
@@ -17,11 +21,13 @@ export function parseConflictBlocks(doc: Text): ConflictBlock[] {
 
   for (let i = 1; i <= doc.lines; i++) {
     const text = doc.line(i).text;
-    if (text.startsWith('<<<<<<<')) {
+    if (isMarker(text, '<<<<<<<')) {
       current = { index: index++, ourMarkerLine: i, ourLabel: text.slice(8).trim() || 'HEAD' };
-    } else if (current != null && current.sepLine == null && text.startsWith('=======')) {
+    } else if (current != null && current.sepLine == null && current.baseMarkerLine == null && isMarker(text, '|||||||')) {
+      current.baseMarkerLine = i;
+    } else if (current != null && current.sepLine == null && text === '=======') {
       current.sepLine = i;
-    } else if (current != null && current.sepLine != null && text.startsWith('>>>>>>>')) {
+    } else if (current != null && current.sepLine != null && isMarker(text, '>>>>>>>')) {
       current.theirMarkerLine = i;
       current.theirLabel = text.slice(8).trim();
       blocks.push(current as ConflictBlock);
@@ -39,7 +45,7 @@ export const conflictBlocksField = StateField.define<ConflictBlock[]>({
 
 type ResolveType = 'current' | 'incoming' | 'both';
 
-function computeResolution(
+export function computeResolution(
   doc: Text,
   block: ConflictBlock,
   type: ResolveType,
@@ -51,7 +57,7 @@ function computeResolution(
     : doc.length;
 
   const oursLines: string[] = [];
-  for (let l = ourMarkerLine + 1; l < sepLine; l++) oursLines.push(doc.line(l).text);
+  for (let l = ourMarkerLine + 1; l < (block.baseMarkerLine ?? sepLine); l++) oursLines.push(doc.line(l).text);
 
   const theirsLines: string[] = [];
   for (let l = sepLine + 1; l < theirMarkerLine; l++) theirsLines.push(doc.line(l).text);

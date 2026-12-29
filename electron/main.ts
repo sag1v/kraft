@@ -17,9 +17,24 @@ async function shellExec(
   cmd: string,
   args: string[],
   opts: { cwd?: string; encoding?: BufferEncoding | 'utf-8'; timeout?: number; maxBuffer?: number }
-) {
+): Promise<{ stdout: string; stderr: string }> {
   const env = await getShellEnv();
-  return execFileAsync(cmd, args, { ...opts, env } as any);
+  return execFileAsync(cmd, args, { ...opts, env } as any) as unknown as Promise<{ stdout: string; stderr: string }>;
+}
+
+const GIT_LIST_MAX_BUFFER = 64 * 1024 * 1024;
+const GIT_PATHS_PER_CALL = 500;
+
+// Runs a git command on explicit paths. Paths are literal, so "[id].ts" does not
+// also match "i.ts", and long lists are split to stay below the OS argument limit.
+async function gitOnPaths(repoRoot: string, args: string[], paths: string[], timeout: number): Promise<void> {
+  for (let i = 0; i < paths.length; i += GIT_PATHS_PER_CALL) {
+    await shellExec('git', ['--literal-pathspecs', ...args, '--', ...paths.slice(i, i + GIT_PATHS_PER_CALL)], {
+      cwd: repoRoot,
+      encoding: 'utf-8',
+      timeout,
+    });
+  }
 }
 
 let mainWindow: BrowserWindow | null = null;
@@ -66,8 +81,12 @@ async function createZshIntegration(): Promise<{ extraEnv: Record<string, string
 # history-incremental-search-backward. Restore it only if it ended up as redisplay.
 [[ "\$(bindkey '^R' 2>/dev/null)" == *redisplay* ]] && bindkey '^R' history-incremental-search-backward
 # Kraft shell integration — emit OSC 7 on every directory change
+# The path is percent-encoded byte by byte, so names with %, # or ? stay intact
 __kraft_osc7() {
-  printf '\\033]7;file://%s%s\\033\\\\' "\${HOST:-\$(hostname -s 2>/dev/null || echo localhost)}" "\${PWD}"
+  emulate -L zsh
+  setopt extendedglob
+  local LC_ALL=C MATCH MBEGIN MEND
+  printf '\\033]7;file://%s%s\\033\\\\' "\${HOST:-\$(hostname -s 2>/dev/null || echo localhost)}" "\${PWD//(#m)[^A-Za-z0-9\\/._~-]/%\${(l:2::0:)\$(([##16]#MATCH))}}"
 }
 # chpwd fires immediately on cd (before the prompt), precmd is the safety net
 autoload -Uz add-zsh-hook 2>/dev/null
@@ -79,7 +98,8 @@ __kraft_osc7
     await fs.promises.writeFile(path.join(tempDir, '.zshrc'), zshrc);
 
     const cleanup = () => {
-      fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      // Synchronous, because the app can exit right after the last window closes
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best effort */ }
     };
 
     return { extraEnv: { ZDOTDIR: tempDir }, cleanup };
@@ -89,6 +109,15 @@ __kraft_osc7
 }
 
 const ptyInstances = new Map<string, PtyInstance>();
+
+function destroyPty(id: string): void {
+  const instance = ptyInstances.get(id);
+  if (!instance) return;
+  ptyInstances.delete(id);
+  instance.process.kill();
+  instance.zdotdirCleanup?.();
+}
+
 let terminalIdCounter = 0;
 
 // Serialize git index operations per repo to prevent index.lock conflicts
@@ -109,17 +138,89 @@ interface DirCacheEntry {
 const dirCache = new Map<string, DirCacheEntry>();
 const DIR_CACHE_TTL = 5000;
 
-interface ActiveWatcherEntry { watcher: fs.FSWatcher; webContentsId: number; }
-interface GitWatcherEntry { watchers: fs.FSWatcher[]; webContentsId: number; }
-interface DirFileEntry { webContentsId: number; timer: ReturnType<typeof setTimeout> | null; }
+// A watcher is shared by every window (and every component in a window) that asked
+// for it. It closes when the last one lets go. webContentsId → number of requests.
+type WatchOwners = Map<number, number>;
+
+function addOwner(owners: WatchOwners, webContentsId: number): void {
+  owners.set(webContentsId, (owners.get(webContentsId) ?? 0) + 1);
+}
+
+function removeOwner(owners: WatchOwners, webContentsId: number): void {
+  const count = owners.get(webContentsId) ?? 0;
+  if (count > 1) owners.set(webContentsId, count - 1);
+  else owners.delete(webContentsId);
+}
+
+function sendToOwners(owners: WatchOwners, channel: string, ...args: any[]): void {
+  for (const id of owners.keys()) sendToWebContents(id, channel, ...args);
+}
+
+interface SharedWatcherEntry { close: () => void; owners: WatchOwners; }
+interface DirFileEntry { owners: WatchOwners; timer: ReturnType<typeof setTimeout> | null; }
 interface DirFileWatcherEntry { watcher: fs.FSWatcher; files: Map<string, DirFileEntry>; }
 
-const activeWatchers = new Map<string, ActiveWatcherEntry>();
-const gitWatchers = new Map<string, GitWatcherEntry>();
+const activeWatchers = new Map<string, SharedWatcherEntry>();
+const gitWatchers = new Map<string, SharedWatcherEntry>();
 // Keyed by directory path; each entry watches one dir and tracks individual files within it.
 // Using directory-level FSEvents (path-based) instead of per-file kqueue (inode-based) so that
 // atomic saves from external editors (write temp + rename) are detected reliably on macOS.
 const dirFileWatchers = new Map<string, DirFileWatcherEntry>();
+
+function closeIfUnowned(watchers: Map<string, SharedWatcherEntry>, key: string): void {
+  const entry = watchers.get(key);
+  if (!entry || entry.owners.size > 0) return;
+  entry.close();
+  watchers.delete(key);
+}
+
+function closeFileWatchIfUnowned(dir: string, base: string): void {
+  const dirEntry = dirFileWatchers.get(dir);
+  const fileEntry = dirEntry?.files.get(base);
+  if (!dirEntry || !fileEntry || fileEntry.owners.size > 0) return;
+  if (fileEntry.timer !== null) clearTimeout(fileEntry.timer);
+  dirEntry.files.delete(base);
+  if (dirEntry.files.size === 0) {
+    dirEntry.watcher.close();
+    dirFileWatchers.delete(dir);
+  }
+}
+
+/** Ends the shells and watchers of one window. */
+function releaseWindowResources(webContentsId: number): void {
+  for (const [id, instance] of ptyInstances) {
+    if (instance.webContentsId !== webContentsId) continue;
+    destroyPty(id);
+    agentManager.unregisterTerminal(id);
+  }
+  for (const watchers of [activeWatchers, gitWatchers]) {
+    for (const [key, entry] of watchers) {
+      entry.owners.delete(webContentsId);
+      closeIfUnowned(watchers, key);
+    }
+  }
+  for (const [dir, dirEntry] of dirFileWatchers) {
+    for (const [base, fileEntry] of dirEntry.files) {
+      fileEntry.owners.delete(webContentsId);
+      closeFileWatchIfUnowned(dir, base);
+    }
+  }
+}
+
+/** Resolves the git dir and the common dir. They differ in a linked worktree. */
+function resolveGitDirs(repoRoot: string): string[] {
+  let gitDir = path.join(repoRoot, '.git');
+  try {
+    if (fs.statSync(gitDir).isFile()) {
+      const target = fs.readFileSync(gitDir, 'utf-8').match(/^gitdir: (.+)$/m)?.[1];
+      if (target) gitDir = path.resolve(repoRoot, target);
+    }
+    const commonDir = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf-8').trim();
+    return [gitDir, path.resolve(gitDir, commonDir)];
+  } catch {
+    return [gitDir]; // no "commondir" file: a normal repo
+  }
+}
 
 function getDefaultShell(): string {
   if (process.platform === 'win32') {
@@ -547,6 +648,9 @@ function createWindow() {
     win.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 
+  // A reload starts a new page that knows nothing about the old page's shells and watchers
+  win.webContents.on('did-navigate', () => releaseWindowResources(winWebContentsId));
+
   win.webContents.on('did-finish-load', () => {
     const saved = loadSettings();
     if (saved.zoomLevel != null) {
@@ -564,41 +668,7 @@ function createWindow() {
 
   win.on('closed', () => {
     windowActiveWorkspace.delete(winWebContentsId);
-    // Clean up PTY instances owned by this window
-    for (const [id, instance] of ptyInstances) {
-      if (instance.webContentsId === winWebContentsId) {
-        instance.process.kill();
-        ptyInstances.delete(id);
-        agentManager.unregisterTerminal(id);
-      }
-    }
-    // Clean up directory watchers owned by this window
-    for (const [dirPath, entry] of activeWatchers) {
-      if (entry.webContentsId === winWebContentsId) {
-        entry.watcher.close();
-        activeWatchers.delete(dirPath);
-      }
-    }
-    // Clean up file watchers owned by this window
-    for (const [dir, dirEntry] of dirFileWatchers) {
-      for (const [base, fileEntry] of dirEntry.files) {
-        if (fileEntry.webContentsId === winWebContentsId) {
-          if (fileEntry.timer !== null) clearTimeout(fileEntry.timer);
-          dirEntry.files.delete(base);
-        }
-      }
-      if (dirEntry.files.size === 0) {
-        dirEntry.watcher.close();
-        dirFileWatchers.delete(dir);
-      }
-    }
-    // Clean up git watchers owned by this window
-    for (const [repoRoot, entry] of gitWatchers) {
-      if (entry.webContentsId === winWebContentsId) {
-        for (const w of entry.watchers) w.close();
-        gitWatchers.delete(repoRoot);
-      }
-    }
+    releaseWindowResources(winWebContentsId);
     // Update mainWindow reference if this was it
     if (mainWindow === win) {
       const remaining = BrowserWindow.getAllWindows().filter(w => !w.isDestroyed());
@@ -746,10 +816,10 @@ function setupIPC() {
     try {
       const { stdout } = await execFileAsync(
         'git',
-        ['ls-files', '--cached', '--others', '--exclude-standard'],
-        { cwd: rootDir, maxBuffer: 1024 * 1024 }
+        ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+        { cwd: rootDir, maxBuffer: GIT_LIST_MAX_BUFFER }
       );
-      const files = stdout.split('\n').filter(Boolean);
+      const files = stdout.split('\0').filter(Boolean);
       const results: { path: string; isDirectory: boolean }[] = [];
       for (const file of files) {
         const matchTarget = isPathQuery
@@ -888,15 +958,15 @@ function setupIPC() {
     // Try git grep first (respects .gitignore, fast for large repos)
     let didUseGitGrep = false;
     try {
-      const gitArgs: string[] = ['grep', '-n', '--untracked'];
+      const gitArgs: string[] = ['-c', 'core.quotePath=false', 'grep', '-n', '--untracked'];
       if (!caseSensitive) gitArgs.push('-i');
       if (wholeWord) gitArgs.push('-w');
-      if (useRegex) gitArgs.push('-E'); else gitArgs.push('-F');
-
-      if (includePattern) {
-        gitArgs.push('--', query, `*${includePattern}`);
-      } else {
-        gitArgs.push('--', query);
+      // -P is closest to the JavaScript syntax that highlights the matches (\d, \b, lookarounds)
+      gitArgs.push(useRegex ? '-P' : '-F', '-e', query, '--');
+      if (includePattern) gitArgs.push(`*${includePattern}`);
+      if (excludePattern) {
+        // The pattern can name a file or a directory at any depth
+        gitArgs.push(`:(exclude,glob)**/${excludePattern}`, `:(exclude,glob)**/${excludePattern}/**`);
       }
 
       const result = await shellExec('git', gitArgs, {
@@ -905,7 +975,7 @@ function setupIPC() {
         timeout: 15000,
         maxBuffer: 10 * 1024 * 1024,
       });
-      const stdout = result.stdout as unknown as string;
+      const stdout = result.stdout;
 
       if (stdout) processGrepOutput(stdout, false);
       didUseGitGrep = true;
@@ -1007,7 +1077,10 @@ function setupIPC() {
           cwd: dirPath,
           encoding: 'utf-8',
           timeout: 3000,
-        }),
+        }).catch(() =>
+          // HEAD does not resolve before the first commit, but it still names the branch
+          shellExec('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: dirPath, encoding: 'utf-8', timeout: 3000 })
+        ),
         shellExec('git', ['rev-parse', '--show-toplevel'], {
           cwd: dirPath,
           encoding: 'utf-8',
@@ -1050,11 +1123,12 @@ function setupIPC() {
     return enqueueGitOp(repoRoot, async () => {
     try {
 
-      const { stdout } = await shellExec('git', ['status', '--porcelain'], {
+      // --no-optional-locks: a background refresh must not rewrite the index that we watch
+      const { stdout } = await shellExec('git', ['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=all'], {
         cwd: repoRoot,
         encoding: 'utf-8',
         timeout: 5000,
-        maxBuffer: 1024 * 1024,
+        maxBuffer: GIT_LIST_MAX_BUFFER,
       });
 
       const files: Record<string, string> = {};
@@ -1069,14 +1143,13 @@ function setupIPC() {
         return 'modified';
       };
 
-      for (const line of stdout.split('\n').filter(Boolean)) {
-        const indexStatus = line[0];
-        const workTreeStatus = line[1];
-        let filePath = line.substring(3);
-        if (filePath.includes(' -> ')) {
-          filePath = filePath.split(' -> ')[1];
-        }
-        const fullPath = path.join(repoRoot, filePath);
+      const records = stdout.split('\0').filter(Boolean);
+      for (let i = 0; i < records.length; i++) {
+        const indexStatus = records[i][0];
+        const workTreeStatus = records[i][1];
+        const fullPath = path.join(repoRoot, records[i].substring(3));
+        // A rename or copy is followed by a record that holds only the old path
+        if ('RC'.includes(indexStatus) || 'RC'.includes(workTreeStatus)) i++;
 
         if (indexStatus === '?' && workTreeStatus === '?') {
           files[fullPath] = 'untracked';
@@ -1103,11 +1176,11 @@ function setupIPC() {
       try {
         const { stdout: ignoredStdout } = await shellExec(
           'git',
-          ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory'],
-          { cwd: repoRoot, encoding: 'utf-8', timeout: 5000, maxBuffer: 1024 * 1024 },
+          ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
+          { cwd: repoRoot, encoding: 'utf-8', timeout: 5000, maxBuffer: GIT_LIST_MAX_BUFFER },
         );
         ignored = ignoredStdout
-          .split('\n')
+          .split('\0')
           .filter(Boolean)
           .map((p) => path.join(repoRoot, p.endsWith('/') ? p.slice(0, -1) : p));
       } catch { /* ignore errors — ignored list is best-effort */ }
@@ -1124,13 +1197,13 @@ function setupIPC() {
     const stderr = (e?.stderr as string | undefined)?.trim() ?? '';
     const stdout = (e?.stdout as string | undefined)?.trim() ?? '';
     const combined = [stderr, stdout].filter(Boolean).join('\n').trim();
-    return { success: false, error: combined || 'Unknown git error' };
+    return { success: false, error: combined || e?.message || 'Unknown git error' };
   };
 
   ipcMain.handle('git-stage', (_event, filePaths: string[], repoRoot: string) =>
     enqueueGitOp(repoRoot, async () => {
       try {
-        await shellExec('git', ['add', '--', ...filePaths], { cwd: repoRoot, encoding: 'utf-8', timeout: 5000 });
+        await gitOnPaths(repoRoot, ['add'], filePaths, 5000);
         return { success: true, error: null };
       } catch (e) { return gitResult(e); }
     })
@@ -1139,7 +1212,7 @@ function setupIPC() {
   ipcMain.handle('git-unstage', (_event, filePaths: string[], repoRoot: string) =>
     enqueueGitOp(repoRoot, async () => {
       try {
-        await shellExec('git', ['reset', 'HEAD', '--', ...filePaths], { cwd: repoRoot, encoding: 'utf-8', timeout: 5000 });
+        await gitOnPaths(repoRoot, ['reset', 'HEAD'], filePaths, 5000);
         return { success: true, error: null };
       } catch (e) { return gitResult(e); }
     })
@@ -1148,12 +1221,10 @@ function setupIPC() {
   ipcMain.handle('git-discard-changes', (_event, trackedPaths: string[], untrackedPaths: string[], repoRoot: string) =>
     enqueueGitOp(repoRoot, async () => {
       try {
-        if (trackedPaths.length > 0) {
-          await shellExec('git', ['restore', '--', ...trackedPaths], { cwd: repoRoot, encoding: 'utf-8', timeout: 10000 });
-        }
-        if (untrackedPaths.length > 0) {
-          await Promise.all(untrackedPaths.map(fp => fs.promises.unlink(fp).catch(() => {})));
-        }
+        await gitOnPaths(repoRoot, ['restore'], trackedPaths, 10000);
+        await Promise.all(untrackedPaths.map(fp => fs.promises.unlink(fp).catch((e) => {
+          if (e.code !== 'ENOENT') throw e;
+        })));
         return { success: true, error: null };
       } catch (e) { return gitResult(e); }
     })
@@ -1231,24 +1302,23 @@ function setupIPC() {
   ipcMain.handle('git-list-branches', async (_event, repoRoot: string) => {
     try {
       const [localResult, remoteResult] = await Promise.all([
-        shellExec('git', ['branch', '--format=%(HEAD)|%(refname:short)'], { cwd: repoRoot, encoding: 'utf-8', timeout: 5000 }),
-        shellExec('git', ['branch', '-r', '--format=%(refname:short)'], { cwd: repoRoot, encoding: 'utf-8', timeout: 5000 }),
+        shellExec('git', ['branch', '--format=%(HEAD)|%(refname)'], { cwd: repoRoot, encoding: 'utf-8', timeout: 5000 }),
+        shellExec('git', ['branch', '-r', '--format=%(symref)|%(refname:strip=2)'], { cwd: repoRoot, encoding: 'utf-8', timeout: 5000 }),
       ]);
 
       let current = '';
       const local: string[] = [];
       for (const line of localResult.stdout.split('\n').filter(Boolean)) {
-        const pipeIdx = line.indexOf('|');
-        const head = pipeIdx >= 0 ? line.slice(0, pipeIdx) : '';
-        const name = pipeIdx >= 0 ? line.slice(pipeIdx + 1) : line;
+        const [, head, name] = line.match(/^(.)\|refs\/heads\/(.+)$/) ?? [];
+        if (!name) continue; // "(HEAD detached at ...)" is not a branch
         if (head === '*') current = name;
         local.push(name);
       }
 
       const remote = remoteResult.stdout
         .split('\n')
-        .map(l => l.trim())
-        .filter(l => l && !l.includes('HEAD'));
+        .filter(l => l.startsWith('|')) // a symref, such as origin/HEAD, is only an alias
+        .map(l => l.slice(1));
 
       return { local, remote, current };
     } catch {
@@ -1282,6 +1352,8 @@ function setupIPC() {
           encoding: 'utf-8',
           timeout: 3000,
         });
+        // Before the first commit there is nothing to compare with
+        await shellExec('git', ['rev-parse', '--verify', 'HEAD'], { cwd: repoRoot, encoding: 'utf-8', timeout: 3000 });
       } catch {
         const content = await fs.promises.readFile(filePath, 'utf-8');
         return { diff: null, isNew: true, content };
@@ -1353,8 +1425,7 @@ function setupIPC() {
     });
 
     ptyProcess.onExit(({ exitCode }: { exitCode: number }) => {
-      const inst = ptyInstances.get(id);
-      inst?.zdotdirCleanup?.();
+      zshIntegration?.cleanup();
       ptyInstances.delete(id);
       sendToWebContents(webContentsId, 'terminal-exit', id, exitCode);
     });
@@ -1431,11 +1502,7 @@ function setupIPC() {
   });
 
   ipcMain.on('terminal-destroy', (_event, id: string) => {
-    const instance = ptyInstances.get(id);
-    if (instance) {
-      instance.process.kill();
-      ptyInstances.delete(id);
-    }
+    destroyPty(id);
     agentManager.unregisterTerminal(id);
   });
 
@@ -1445,7 +1512,8 @@ function setupIPC() {
 
   ipcMain.handle('get-settings', () => loadSettings());
   ipcMain.handle('save-settings', (_event, settings: Record<string, any>) => {
-    saveSettings(settings);
+    // Merge, because the renderer sends only its own keys. zoomLevel is written here, for example.
+    saveSettings({ ...loadSettings(), ...settings });
     return true;
   });
 
@@ -1502,7 +1570,23 @@ function setupIPC() {
       .replace(/\s+/g, '-')
       .toLowerCase()
       .slice(0, 50);
-    const filename = `${safeName}.json`;
+
+    // Different names can give the same safe name ("שלום" and "עולם" both give "____"),
+    // so only reuse a file that holds a workspace with this exact name.
+    const nameByFile = new Map<string, string | null>();
+    for (const file of await fs.promises.readdir(dir)) {
+      if (!file.endsWith('.json')) continue;
+      try {
+        nameByFile.set(file, JSON.parse(await fs.promises.readFile(path.join(dir, file), 'utf-8')).name ?? null);
+      } catch {
+        nameByFile.set(file, null);
+      }
+    }
+    let filename = [...nameByFile].find(([, name]) => name === workspace.name)?.[0];
+    for (let n = 1; !filename; n++) {
+      const candidate = n === 1 ? `${safeName}.json` : `${safeName}-${n}.json`;
+      if (!nameByFile.has(candidate)) filename = candidate;
+    }
     await fs.promises.writeFile(path.join(dir, filename), JSON.stringify(workspace, null, 2));
     rebuildDockMenu();
     return { filename };
@@ -1552,123 +1636,125 @@ function setupIPC() {
   });
 
   ipcMain.on('watch-directory', (event, dirPath: string) => {
-    if (activeWatchers.has(dirPath)) return;
-    const webContentsId = event.sender.id;
-    try {
-      const watcher = fs.watch(dirPath, { recursive: true }, (eventType, filename) => {
-        sendToWebContents(webContentsId, 'directory-changed', dirPath, eventType, filename);
-      });
-      activeWatchers.set(dirPath, { watcher, webContentsId });
-    } catch {
-      // directory not watchable
+    let entry = activeWatchers.get(dirPath);
+    if (!entry) {
+      try {
+        const owners: WatchOwners = new Map();
+        const watcher = fs.watch(dirPath, { recursive: true }, (eventType, filename) => {
+          sendToOwners(owners, 'directory-changed', dirPath, eventType, filename);
+        });
+        entry = { owners, close: () => watcher.close() };
+        activeWatchers.set(dirPath, entry);
+      } catch {
+        return; // directory not watchable
+      }
     }
+    addOwner(entry.owners, event.sender.id);
   });
 
-  ipcMain.on('unwatch-directory', (_event, dirPath: string) => {
+  ipcMain.on('unwatch-directory', (event, dirPath: string) => {
     const entry = activeWatchers.get(dirPath);
-    if (entry) {
-      entry.watcher.close();
-      activeWatchers.delete(dirPath);
-    }
+    if (!entry) return;
+    removeOwner(entry.owners, event.sender.id);
+    closeIfUnowned(activeWatchers, dirPath);
   });
 
   ipcMain.on('watch-file', (event, filePath: string) => {
-    const webContentsId = event.sender.id;
     const dir = path.dirname(filePath);
     const base = path.basename(filePath);
 
-    if (!dirFileWatchers.has(dir)) {
+    let dirEntry = dirFileWatchers.get(dir);
+    if (!dirEntry) {
       try {
-        const entry: DirFileWatcherEntry = { watcher: null as any, files: new Map() };
+        const files = new Map<string, DirFileEntry>();
         const watcher = fs.watch(dir, (_eventType, filename) => {
           if (!filename) return;
-          const fileEntry = entry.files.get(filename);
+          const fileEntry = files.get(filename);
           if (!fileEntry) return;
           if (fileEntry.timer !== null) clearTimeout(fileEntry.timer);
           fileEntry.timer = setTimeout(() => {
             fileEntry.timer = null;
-            sendToWebContents(fileEntry.webContentsId, 'file-changed', path.join(dir, filename));
+            sendToOwners(fileEntry.owners, 'file-changed', path.join(dir, filename));
           }, 100);
         });
         watcher.on('error', () => {
-          for (const fe of entry.files.values()) {
+          for (const fe of files.values()) {
             if (fe.timer !== null) clearTimeout(fe.timer);
           }
           watcher.close();
           dirFileWatchers.delete(dir);
         });
-        entry.watcher = watcher;
-        dirFileWatchers.set(dir, entry);
+        dirEntry = { watcher, files };
+        dirFileWatchers.set(dir, dirEntry);
       } catch {
         return;
       }
     }
 
-    dirFileWatchers.get(dir)!.files.set(base, { webContentsId, timer: null });
+    let fileEntry = dirEntry.files.get(base);
+    if (!fileEntry) {
+      fileEntry = { owners: new Map(), timer: null };
+      dirEntry.files.set(base, fileEntry);
+    }
+    addOwner(fileEntry.owners, event.sender.id);
   });
 
-  ipcMain.on('unwatch-file', (_event, filePath: string) => {
+  ipcMain.on('unwatch-file', (event, filePath: string) => {
     const dir = path.dirname(filePath);
     const base = path.basename(filePath);
-    const dirEntry = dirFileWatchers.get(dir);
-    if (!dirEntry) return;
-    const fileEntry = dirEntry.files.get(base);
-    if (fileEntry?.timer !== null) clearTimeout(fileEntry!.timer!);
-    dirEntry.files.delete(base);
-    if (dirEntry.files.size === 0) {
-      dirEntry.watcher.close();
-      dirFileWatchers.delete(dir);
-    }
+    const fileEntry = dirFileWatchers.get(dir)?.files.get(base);
+    if (!fileEntry) return;
+    removeOwner(fileEntry.owners, event.sender.id);
+    closeFileWatchIfUnowned(dir, base);
   });
 
   ipcMain.on('watch-git-repo', (event, repoRoot: string) => {
-    if (gitWatchers.has(repoRoot)) return;
-    const webContentsId = event.sender.id;
-    const gitDir = path.join(repoRoot, '.git');
-    const watchers: fs.FSWatcher[] = [];
+    let entry = gitWatchers.get(repoRoot);
+    if (!entry) {
+      const owners: WatchOwners = new Map();
+      const watchers: fs.FSWatcher[] = [];
 
-    const notify = () => {
-      sendToWebContents(webContentsId, 'git-changed', repoRoot);
-    };
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+      const debouncedNotify = () => {
+        if (debounceTimer !== null) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => sendToOwners(owners, 'git-changed', repoRoot), 150);
+      };
 
-    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-    const debouncedNotify = () => {
-      if (debounceTimer !== null) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(notify, 150);
-    };
+      const tryWatch = (target: string, recursive: boolean, onlyFiles?: string[]) => {
+        try {
+          watchers.push(fs.watch(target, { recursive }, (_eventType, filename) => {
+            if (!onlyFiles || (filename && onlyFiles.includes(filename))) debouncedNotify();
+          }));
+        } catch {
+          // target may not exist
+        }
+      };
 
-    const tryWatch = (target: string) => {
-      try {
-        const w = fs.watch(target, { recursive: false }, debouncedNotify);
-        watchers.push(w);
-      } catch {
-        // target may not exist yet
+      // Watch the directory, not the files: git replaces these files by rename,
+      // and a watcher on the file itself stops at the first replacement.
+      for (const gitDir of resolveGitDirs(repoRoot)) {
+        tryWatch(gitDir, false, ['index', 'HEAD', 'packed-refs']);
+        tryWatch(path.join(gitDir, 'refs'), true);
       }
-    };
+      if (watchers.length === 0) return;
 
-    tryWatch(path.join(gitDir, 'index'));
-    tryWatch(path.join(gitDir, 'HEAD'));
-    tryWatch(path.join(gitDir, 'packed-refs'));
-
-    try {
-      const refsDir = path.join(gitDir, 'refs');
-      const w = fs.watch(refsDir, { recursive: true }, debouncedNotify);
-      watchers.push(w);
-    } catch {
-      // refs dir may not exist
+      entry = {
+        owners,
+        close: () => {
+          if (debounceTimer !== null) clearTimeout(debounceTimer);
+          for (const w of watchers) w.close();
+        },
+      };
+      gitWatchers.set(repoRoot, entry);
     }
-
-    if (watchers.length > 0) {
-      gitWatchers.set(repoRoot, { watchers, webContentsId });
-    }
+    addOwner(entry.owners, event.sender.id);
   });
 
-  ipcMain.on('unwatch-git-repo', (_event, repoRoot: string) => {
+  ipcMain.on('unwatch-git-repo', (event, repoRoot: string) => {
     const entry = gitWatchers.get(repoRoot);
-    if (entry) {
-      for (const w of entry.watchers) w.close();
-      gitWatchers.delete(repoRoot);
-    }
+    if (!entry) return;
+    removeOwner(entry.owners, event.sender.id);
+    closeIfUnowned(gitWatchers, repoRoot);
   });
 
   ipcMain.on('toggle-devtools', (event) => {
@@ -1767,17 +1853,10 @@ app.on('before-quit', () => {
 
 app.on('window-all-closed', () => {
   agentManager.stopAll();
-  for (const [, instance] of ptyInstances) {
-    instance.process.kill();
-  }
-  ptyInstances.clear();
-  for (const [, entry] of activeWatchers) {
-    entry.watcher.close();
-  }
+  for (const id of ptyInstances.keys()) destroyPty(id);
+  for (const entry of activeWatchers.values()) entry.close();
   activeWatchers.clear();
-  for (const [, entry] of gitWatchers) {
-    for (const w of entry.watchers) w.close();
-  }
+  for (const entry of gitWatchers.values()) entry.close();
   gitWatchers.clear();
   for (const [, dirEntry] of dirFileWatchers) {
     for (const fe of dirEntry.files.values()) {

@@ -337,6 +337,10 @@ function createKraftSearchPanel(view: EditorView) {
 const scrollPositions = new Map<string, number>();
 const editorStates = new Map<string, EditorState>();
 
+// A saved state can be restored in another CodeEditor instance. So its update listener
+// must look up the current instance by view, and not keep the one that created it.
+const changeHandlers = new WeakMap<EditorView, React.RefObject<(value: string) => void>>();
+
 export function clearEditorState(filePath: string) {
   editorStates.delete(filePath);
   scrollPositions.delete(filePath);
@@ -404,7 +408,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(
         ...conflictExtension(),
         EditorView.updateListener.of(update => {
           if (update.docChanged && !update.transactions.some(tr => tr.annotation(Transaction.remote))) {
-            onChangeRef.current(update.state.doc.toString());
+            changeHandlers.get(update.view)?.current?.(update.state.doc.toString());
           }
         }),
       ];
@@ -414,6 +418,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(
       const state = savedState ?? EditorState.create({ doc: value, extensions });
 
       const view = new EditorView({ state, parent: containerRef.current });
+      changeHandlers.set(view, onChangeRef);
 
       // CM6 defers its initial measure phase (which calls toDOM on widgets) to rAF.
       // Dispatching a no-op in the next frame forces widgets to render immediately.

@@ -8,8 +8,8 @@ const CLAUDE_SESSIONS_DIR = path.join(CLAUDE_HOME, 'sessions');
 const CLAUDE_PROJECTS_DIR = path.join(CLAUDE_HOME, 'projects');
 
 function cwdToProjectSlug(cwd: string): string {
-  const withoutLeadingSlash = cwd.startsWith('/') ? cwd.slice(1) : cwd;
-  return '-' + withoutLeadingSlash.replace(/[/_]/g, '-');
+  // Claude Code replaces every character that is not a letter or a digit
+  return cwd.replace(/[^a-zA-Z0-9]/g, '-');
 }
 
 function findSessionFile(pid: number): { sessionId: string; cwd: string } | null {
