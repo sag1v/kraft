@@ -39,11 +39,19 @@ function normalizePanelLayout(raw: unknown): PanelId[][] {
     while (row.length < maxCols) row.push(row[row.length - 1]);
   }
 
-  const present = new Set(result.flat());
-  const missing = ALL_PANELS.filter(id => !present.has(id));
-  if (missing.length > 0) {
+  for (const missing of ALL_PANELS.filter(id => !result.flat().includes(id))) {
     const lastRow = result[result.length - 1];
-    for (const m of missing) lastRow[lastRow.length - 1] = m;
+    const lastCell = lastRow[lastRow.length - 1];
+    const cellCount = result.flat().filter(id => id === lastCell).length;
+    if (cellCount > 1) {
+      lastRow[lastRow.length - 1] = missing;
+    } else {
+      // Replacing the only cell of a panel would drop that panel, so add a column
+      for (const row of result) {
+        if (missing === 'explorer') row.unshift(missing);
+        else row.push(missing);
+      }
+    }
   }
 
   return result;
@@ -1424,6 +1432,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setSettings(prev => {
       const next: AppSettings = {
         ...prev,
+        defaultLayout: 'custom',
         panelLayout: normalized,
         savedCustomLayout: normalized.map(r => [...r]),
         customPanelVisibility: { ...panelVisibilityRef.current },
@@ -1451,7 +1460,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     setLayoutState('custom');
     setSettings(prev => {
-      const updated = { ...prev, customPanelVisibility: { ...next } };
+      const updated: AppSettings = {
+        ...prev,
+        // Startup restores customPanelVisibility only for the custom layout
+        defaultLayout: 'custom',
+        customPanelVisibility: { ...next },
+        // This preset has only a terminal cell, so make room for the other panels
+        ...(prev.defaultLayout === 'get-shit-done' ? { panelLayout: normalizePanelLayout(prev.panelLayout) } : {}),
+      };
       window.api?.saveSettings(updated);
       return updated;
     });
