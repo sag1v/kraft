@@ -149,6 +149,31 @@ describe('explorer', () => {
 });
 
 describe('settings', () => {
+  it('restores minimized panels after a restart', async () => {
+    await mount(null, { defaultLayout: 'watch-shit-done' });
+    await run(() => ctx.setPanelVisibility('editor', false));
+    const stored = { ...saved, ...api.saveSettings.mock.calls.at(-1)![0] };
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await mount(null, stored);
+    expect(ctx.panelVisibility).toEqual({ explorer: true, editor: false, terminal: true });
+    expect(ctx.panelLayout).toEqual([['explorer', 'terminal'], ['explorer', 'editor']]);
+  });
+
+  it('keeps the terminal in the layout when a panel was opened from the terminal-only preset', async () => {
+    await mount(null);
+    await run(() => ctx.setLayout('get-shit-done'));
+    await run(() => ctx.setPanelVisibility('editor', true));
+    const stored = { ...api.saveSettings.mock.calls.at(-1)![0] };
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await mount(null, stored);
+    expect(new Set(ctx.panelLayout.flat())).toEqual(new Set(['explorer', 'editor', 'terminal']));
+    expect(ctx.panelVisibility.terminal).toBe(true);
+  });
+
   it('does not send back stale values that other code owns', async () => {
     const group = { id: 'g', label: 'x', rows: [], rowPcts: [], focusedPaneId: '' };
     await mount(null, { theme: 'kraft-dark', zoomLevel: 2, recentlyClosedGroups: [{ group, index: 0 }] });
