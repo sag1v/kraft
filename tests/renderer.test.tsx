@@ -119,6 +119,17 @@ describe('explorer', () => {
     expect(host.querySelector('[data-path="/home/.env"]')).toBeNull();
   });
 
+  it('"CD to Here" uses double quotes on Windows, where cmd.exe does not know single quotes', async () => {
+    api.getPlatform = async () => 'win32';
+    disk = { '/home/my dir/f': '' };
+    await mount(<Explorer />);
+    await settle(20);
+    await run(() => host.querySelector('[data-path="/home/my dir"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })));
+    const button = [...host.querySelectorAll('button')].find(b => b.textContent === 'CD to Here')!;
+    await run(() => button.click());
+    expect(api.writeTerminal.mock.calls[0][1]).toBe('cd "/home/my dir"\r');
+  });
+
   it('"CD to Here" does not let the shell expand the folder name', async () => {
     const dir = `/home/$(echo ran) \`echo ran\` "it's"`;
     disk = { [`${dir}/f`]: '' };

@@ -3,7 +3,7 @@ import { VscFolderOpened, VscFiles, VscSourceControl, VscNewFile, VscNewFolder, 
 import { useUIContext, useSessionContext } from '../context/AppContext';
 import { FileIcon } from './FileIcon';
 import { IconButton, PanelMinimizeButton, PanelMaximizeButton } from './IconButton';
-import { shortenPath, normPath, isPathWithinRoot, shellQuote } from '../utils';
+import { shortenPath, normPath, isPathWithinRoot, quotePathForShell } from '../utils';
 import type { DirEntry, GitFileStatus, AgentContextDir, DirReadResult, ContentSearchFileResult } from '../types';
 import { tooltipWithShortcut } from '../shortcuts';
 
@@ -2120,7 +2120,7 @@ export function Explorer() {
                 className="tab-context-item"
                 onClick={() => {
                   if (focusedPaneId) {
-                    window.api.writeTerminal(focusedPaneId, `cd ${shellQuote(fileContextMenu.path)}\r`);
+                    window.api.writeTerminal(focusedPaneId, `cd ${quotePathForShell(fileContextMenu.path, platform)}\r`);
                     setPanelVisibility('terminal', true);
                     requestAnimationFrame(() => {
                       document.querySelector<HTMLElement>(
