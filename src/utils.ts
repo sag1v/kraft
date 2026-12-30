@@ -17,3 +17,8 @@ export function shortenPath(path: string, homeDir: string): string {
 export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
+
+/** Quotes a path for the default shell of the platform. Windows paths cannot contain a double quote. */
+export function quotePathForShell(path: string, platform: string): string {
+  return platform === 'win32' ? `"${path}"` : shellQuote(path);
+}

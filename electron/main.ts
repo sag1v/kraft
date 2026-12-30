@@ -1046,8 +1046,10 @@ function setupIPC() {
       const inclRe = includePattern
         ? new RegExp('^' + includePattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
         : null;
+      // Same rules as the git pathspec above: the pattern matches a file or a directory
+      // at any depth, and "*" stays inside one path segment
       const exclRe = excludePattern
-        ? new RegExp('^' + excludePattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$')
+        ? new RegExp('^(?:.*/)?' + excludePattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]') + '$')
         : null;
 
       let queue = [rootDir];
@@ -1064,6 +1066,7 @@ function setupIPC() {
 
           for (const entry of dirEntries) {
             const fullPath = path.join(dir, entry.name);
+            if (exclRe?.test(path.relative(rootDir, fullPath).split(path.sep).join('/'))) continue;
             if (entry.isDirectory()) {
               if (!SKIP_DIRS.has(entry.name) && !entry.name.startsWith('.')) {
                 nextQueue.push(fullPath);
@@ -1072,7 +1075,6 @@ function setupIPC() {
               const ext = path.extname(entry.name).toLowerCase();
               if (BINARY_EXTS.has(ext)) continue;
               if (inclRe && !inclRe.test(entry.name)) continue;
-              if (exclRe && exclRe.test(entry.name)) continue;
 
               try {
                 const stat = await fs.promises.stat(fullPath);
@@ -1413,6 +1415,7 @@ function setupIPC() {
       : baseEnv;
 
     let ptyProcess: PtyProcess;
+    let ended = false;
     try {
       ptyProcess = await spawnPty(shellPath, shellArgs, {
         name: 'xterm-256color',
@@ -1426,6 +1429,7 @@ function setupIPC() {
           trackCwd(id, data);
         },
         onExit: (exitCode) => {
+          ended = true;
           zshIntegration?.cleanup();
           ptyInstances.delete(id);
           sendToWebContents(webContentsId, 'terminal-exit', id, exitCode);
@@ -1435,6 +1439,9 @@ function setupIPC() {
       zshIntegration?.cleanup();
       throw e;
     }
+
+    // The exit can arrive before this code continues. Publishing it now would leave a dead terminal.
+    if (ended) throw new Error('The terminal ended while it was starting');
 
     const owner = electronWebContents.fromId(webContentsId);
     if (!owner || owner.isDestroyed()) {

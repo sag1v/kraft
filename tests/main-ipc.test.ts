@@ -21,6 +21,7 @@ const h = vi.hoisted(() => {
     home,
     windowClosed: false,
     gitCalls: [] as string[][],
+    crashAfterSpawn: false,
     invoke: new Map<string, (...args: any[]) => any>(),
     on: new Map<string, (...args: any[]) => any>(),
     pageEvents: new Map<string, (...args: any[]) => any>(),
@@ -37,7 +38,10 @@ vi.mock('electron', async () => {
       const child: any = new EventEmitter();
       const handle = createPtyHost(
         (...args: any[]) => require('node-pty').spawn(...args),
-        (message) => setImmediate(() => child.emit('message', message)),
+        (message) => setImmediate(() => {
+          child.emit('message', message);
+          if (h.crashAfterSpawn && message.type === 'spawned') child.emit('exit', 1);
+        }),
       );
       child.postMessage = (message: any) => setImmediate(() => handle(message));
       return child;
@@ -229,6 +233,18 @@ describe('search', () => {
       .toEqual(['gen/b.ts', 'src/a.ts']);
   });
 
+  it('applies the same exclude rules outside a git repo', async () => {
+    const root = tmp();
+    for (const f of ['src/a.ts', 'src/a.test.ts', 'gen/b.ts', 'src/gen/deep/c.ts']) write(root, f, 'needle\n');
+    const search = async (excludePattern: string) => names(root, await invoke('search-content', root, 'needle', { excludePattern }));
+    expect(await search('gen')).toEqual(['src/a.test.ts', 'src/a.ts']);
+    expect(await search('*.test.ts')).toEqual(['gen/b.ts', 'src/a.ts', 'src/gen/deep/c.ts']);
+    expect(await search('src/gen')).toEqual(['gen/b.ts', 'src/a.test.ts', 'src/a.ts']);
+    git(root, 'init', '-q');
+    expect(await search('gen')).toEqual(['src/a.test.ts', 'src/a.ts']);
+    expect(await search('src/gen')).toEqual(['gen/b.ts', 'src/a.test.ts', 'src/a.ts']);
+  });
+
   it('supports regex classes such as \\d inside a git repo', async () => {
     const root = repo({ 'a.txt': 'abc 123\n' });
     const res = await invoke('search-content', root, 'c \\d+', { useRegex: true });
@@ -369,6 +385,17 @@ describe.skipIf(!fs.existsSync('/bin/zsh'))('zsh terminal', () => {
     const failing = h.invoke.get('create-terminal')!(eventFrom(1), { cwd: h.home, shell: '/bin/zsh', cols: 'bad' });
     await expect(failing).rejects.toThrow();
     expect(integrationDirs()).toHaveLength(before);
+  });
+
+  it('does not publish a terminal whose helper process crashed while it was starting', async () => {
+    h.crashAfterSpawn = true;
+    try {
+      await expect(invoke('create-terminal', { cwd: h.home, shell: '/bin/zsh' })).rejects.toThrow('ended');
+    } finally {
+      h.crashAfterSpawn = false;
+    }
+    const { id } = await invoke('create-terminal', { cwd: h.home, shell: '/bin/zsh' });
+    emit(1, 'terminal-destroy', id);
   });
 
   it('ends a shell whose window closed while it was starting', async () => {
